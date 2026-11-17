@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "api"
+version = "0.1.0"
+description = "FastAPI backend service for Sarvam Calling SaaS"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "pydantic-settings",
+    "redis",
+    "shared"
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["api*"]

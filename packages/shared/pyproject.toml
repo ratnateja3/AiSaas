@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shared"
+version = "0.1.0"
+description = "Shared models, database utilities, and provider interfaces for Sarvam calling SaaS"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "sqlalchemy>=2.0",
+    "pydantic>=2.0",
+    "asyncpg",
+    "psycopg2-binary"
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["shared*"]
