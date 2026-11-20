@@ -25,9 +25,9 @@ test:
 	python -m pytest -v
 
 lint:
-	python -m ruff check .
-	python -m mypy apps/api packages/shared
+	python -m ruff check --no-cache .
+	python -m mypy apps/api packages/shared apps/gateway/providers
 
 format:
-	python -m ruff check --fix .
-	python -m ruff format .
+	python -m ruff check --fix --no-cache .
+	python -m ruff format --no-cache .

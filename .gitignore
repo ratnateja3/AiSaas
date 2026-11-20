@@ -41,6 +41,7 @@ env/
 *.flac
 *.pcm
 *.m4a
+sessions/
 
 # Node / Next.js
 node_modules/
