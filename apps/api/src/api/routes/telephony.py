@@ -1,5 +1,6 @@
 import logging
 import uuid
+from datetime import UTC, datetime
 from typing import Optional
 from urllib.parse import parse_qsl
 
@@ -56,6 +57,8 @@ async def twilio_incoming_call(
     from_number = form_dict.get("From", "")
     to_number = form_dict.get("To", "")
 
+    logger.info(f"📞 [WEBHOOK RECEIVED] Inbound call received: CallSid={call_sid}, From={from_number}, To={to_number}")
+
     # 1. Verify Twilio Signature
     sig_str = x_twilio_signature if isinstance(x_twilio_signature, str) else ""
     if settings.TWILIO_AUTH_TOKEN:
@@ -67,8 +70,9 @@ async def twilio_incoming_call(
             auth_token=settings.TWILIO_AUTH_TOKEN,
         )
         if not is_valid and settings.ENVIRONMENT != "development":
-            logger.warning(f"Invalid Twilio webhook signature for incoming call {call_sid}")
+            logger.warning(f"❌ [SIGNATURE FAILED] Invalid Twilio webhook signature for incoming call {call_sid}")
             raise HTTPException(status_code=403, detail="Invalid request signature")
+        logger.info(f"✅ [SIGNATURE OK] Twilio webhook signature verified for CallSid={call_sid}")
 
     session_factory = get_async_session_factory()
     async with session_factory() as session:
@@ -90,20 +94,26 @@ async def twilio_incoming_call(
         # Set RLS context for organization
         await set_current_org_id(session, agent.org_id)
 
-        # 3. Create Call Record
-        call = Call(
-            id=uuid.uuid4(),
-            org_id=agent.org_id,
-            agent_id=agent.id,
-            agent_version_id=agent_version.id,
-            direction="inbound",
-            from_number=from_number,
-            to_number=to_number,
-            provider_call_sid=call_sid,
-            status="ringing",
-        )
-        session.add(call)
-        await session.commit()
+        # 3. Create or Resolve Call Record
+        stmt_existing = select(Call).where(Call.provider_call_sid == call_sid)
+        existing_call = (await session.execute(stmt_existing)).scalar_one_or_none()
+        if existing_call:
+            call = existing_call
+        else:
+            direction = "outbound" if from_number == settings.TWILIO_PHONE_NUMBER else "inbound"
+            call = Call(
+                id=uuid.uuid4(),
+                org_id=agent.org_id,
+                agent_id=agent.id,
+                agent_version_id=agent_version.id,
+                direction=direction,
+                from_number=from_number,
+                to_number=to_number,
+                provider_call_sid=call_sid,
+                status="ringing",
+            )
+            session.add(call)
+            await session.commit()
 
     # 4. Generate Short-Lived Signed Stream Token (5 minutes TTL)
     token = create_stream_token(
@@ -116,12 +126,14 @@ async def twilio_incoming_call(
     # 5. Build WebSocket URL from PUBLIC_BASE_URL
     ws_base = settings.PUBLIC_BASE_URL.replace("http://", "ws://").replace("https://", "wss://").rstrip("/")
     stream_url = f"{ws_base}/ws/telephony/twilio"
+    status_callback_url = f"{settings.PUBLIC_BASE_URL.rstrip('/')}/api/v1/telephony/twilio/status"
 
     twiml = twilio_provider.generate_stream_twiml(
         stream_url=stream_url,
         call_id=call.id,
         agent_id=agent.id,
         token=token,
+        status_callback_url=status_callback_url,
     )
 
     logger.info(f"Accepted inbound call {call_sid} -> call_id={call.id}, agent='{agent.name}'")
@@ -138,9 +150,23 @@ async def twilio_status_callback(
 
     call_sid = form_dict.get("CallSid", "")
     call_status = form_dict.get("CallStatus", "")
-    call_duration = form_dict.get("CallDuration")
+    call_duration_str = form_dict.get("CallDuration")
 
-    logger.info(f"Twilio status callback: CallSid={call_sid}, status={call_status}, duration={call_duration}s")
+    logger.info(f"📊 [STATUS CALLBACK] CallSid={call_sid}, status={call_status}, duration={call_duration_str}s")
+
+    if call_sid:
+        session_factory = get_async_session_factory()
+        async with session_factory() as session:
+            stmt = select(Call).where(Call.provider_call_sid == call_sid)
+            call = (await session.execute(stmt)).scalar_one_or_none()
+            if call:
+                await set_current_org_id(session, call.org_id)
+                call.status = call_status
+                if call_duration_str and call_duration_str.isdigit():
+                    call.duration_seconds = int(call_duration_str)
+                call.ended_at = datetime.now(UTC)
+                await session.commit()
+
     return {"status": "ok"}
 
 
@@ -247,6 +273,7 @@ async def twilio_media_stream_websocket(websocket: WebSocket) -> None:
                     max_call_seconds=agent_version.max_call_seconds,
                     silence_timeout_seconds=agent_version.silence_timeout_seconds,
                 )
+                logger.info(f"🚀 [STREAM STARTED] Twilio Media Stream connected: streamSid={stream_sid}, call_id={call.id}")
                 await pipeline.start()
 
             elif event_type == "media":
@@ -260,7 +287,7 @@ async def twilio_media_stream_websocket(websocket: WebSocket) -> None:
                     await pipeline.handle_mark(mark_name)
 
             elif event_type == "stop":
-                logger.info("Twilio stream stop event received.")
+                logger.info(f"⏹️ [STREAM STOP] Twilio stream stop event received: streamSid={stream_sid}")
                 if pipeline:
                     await pipeline.end_call(reason="caller_hangup")
                 break

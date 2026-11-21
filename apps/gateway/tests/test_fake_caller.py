@@ -48,6 +48,7 @@ def test_twilio_incoming_webhook():
 
         mock_result = MagicMock()
         mock_result.first.return_value = (mock_agent, mock_version)
+        mock_result.scalar_one_or_none.return_value = None
 
         mock_session = AsyncMock()
         mock_session.add = MagicMock()
@@ -77,7 +78,7 @@ def test_twilio_incoming_webhook():
                 assert response.media_type == "application/xml"
                 body = response.body.decode("utf-8")
                 assert "<Response>" in body
-                assert "<Connect>" in body
+                assert "<Connect" in body
                 assert "<Stream" in body
                 assert 'name="token"' in body
                 assert 'name="call_id"' in body

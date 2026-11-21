@@ -117,3 +117,68 @@ python apps/gateway/scripts/test_pipeline.py
    - Sarvam AI, Exotel, Plivo, and MinIO/S3 integrations reside behind abstract interfaces in `packages/shared`.
 4. **Database Schema Source of Truth**:
    - `docs/schema/*.sql` files serve as the immutable design reference for all SQLAlchemy models and Alembic migrations.
+
+---
+
+## 6. Telephony Integration & Troubleshooting (Twilio Media Streams)
+
+### Step-by-Step Telephony Setup
+
+#### 1. Start the API Server
+The API server hosts both the inbound TwiML webhooks and the bidirectional audio WebSocket endpoint on the same port:
+```bash
+python -m uvicorn api.main:app --host 0.0.0.0 --port 8000
+```
+
+#### 2. Expose via SSH Reverse Tunnel (No .exe Downloads)
+Windows Defender Application Control (WDAC) blocks third-party tunnel binaries (`ngrok.exe`, `cloudflared.exe`). Use Microsoft's built-in `ssh.exe` (`C:\Windows\System32\OpenSSH\ssh.exe`):
+```bash
+ssh -p 443 -R0:localhost:8000 a.pinggy.io
+# Or alternatively:
+# ssh -R 80:localhost:8000 localhost.run
+```
+Copy the generated `https://xxxx.pinggy.link` URL.
+
+> [!IMPORTANT]
+> Update `PUBLIC_BASE_URL` in your `.env` to match the exact tunnel URL:
+> `PUBLIC_BASE_URL=https://xxxx.pinggy.link`
+> Twilio calculates `X-Twilio-Signature` using the full request URL. If `PUBLIC_BASE_URL` differs (e.g. `http` instead of `https` or trailing slash discrepancies), the signature check will fail with 403 Forbidden.
+> Note that whenever you restart the SSH tunnel, a new URL is assigned and `.env` must be updated.
+
+#### 3. Configure Twilio Console
+In the [Twilio Console](https://console.twilio.com) under **Phone Numbers > Manage > Active Numbers**:
+1. Click your active Twilio phone number.
+2. Under **Voice & Fax > A CALL COMES IN**:
+   - Select **Webhook**
+   - URL: `https://xxxx.pinggy.link/api/v1/telephony/twilio/incoming`
+   - Method: **HTTP POST**
+3. Save configuration.
+
+#### 4. Seed the Telugu Voice Agent (If not already seeded)
+```bash
+python apps/api/scripts/seed_agent.py
+```
+
+#### 5. Test Live Outbound Call
+To place an automated outbound test call to your verified mobile number:
+```bash
+python apps/gateway/scripts/outbound_call.py
+# Or override destination:
+python apps/gateway/scripts/outbound_call.py --to +91XXXXXXXXXX
+```
+
+---
+
+### Common Twilio Errors & Fixes Troubleshooting
+
+| Error Code / Symptom | Root Cause | Solution |
+| :--- | :--- | :--- |
+| **403 Forbidden on Webhook** | `PUBLIC_BASE_URL` in `.env` does not match the exact URL requested by Twilio. | Ensure `PUBLIC_BASE_URL` starts with `https://`, has no trailing slash, and matches the active tunnel domain. |
+| **Error 11200: HTTP Retrieval Failure** | Twilio could not connect to your server. | Verify that the API server is running on port 8000 and the SSH tunnel is active. Check tunnel terminal for traffic. |
+| **Error 12100: Document Parse Failure** | Malformed TwiML XML returned by webhook. | Verify that the webhook returns valid XML with `<Response><Connect><Stream...>` and UTF-8 encoding. |
+| **Error 31920: Stream WebSocket Error** | Twilio failed to establish the WebSocket connection to `/ws/telephony/twilio`. | Verify WebSocket route is mounted and public tunnel supports WebSockets (Pinggy and localhost.run natively support WSS). |
+| **WebSocket 1008 Policy Violation** | Stream authentication token invalid, tampered, or expired. | Token has 300s TTL. Ensure `SECRET_KEY` in `.env` matches between webhook and WebSocket server. |
+| **Error 21211: Invalid 'To' Phone Number** | Phone number format rejected by Twilio carrier. | Phone numbers must strictly follow E.164 format: `+` followed by country code and digits (e.g., `+919876543210`). |
+| **Error 21608: Unverified Number (Trial)** | Twilio Trial accounts can only place calls/SMS to verified numbers. | Go to [Twilio Console > Verified Caller IDs](https://console.twilio.com/us1/develop/phone-numbers/manage/verified) and add your mobile phone number. |
+| **Call Terminates at Exactly 180s** | Max duration cap reached. | Expected behavior during testing. Prevents runaway carrier charges. Configurable per agent version via `max_call_seconds`. |
+

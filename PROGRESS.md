@@ -1,6 +1,6 @@
 # Project Implementation Progress
 
-## Current Status: Phase 2A Complete (Ready for Review & Commit)
+## Current Status: Phase 2 In Progress (Phase 2A Complete, Phase 2B Verification Underway)
 
 ---
 
@@ -172,16 +172,63 @@ python apps/gateway/scripts/test_twilio_client.py --live
 
 ---
 
-### Next Up: Phase 2B (Tunneling & Live Twilio Inbound/Outbound Phone Calls)
+### Phase 2B: Live Telephony Streaming & Twilio Verification (In Progress - ~85% Complete)
 
-- **Goal**: Expose the local gateway to Twilio via a tunnel and complete a real inbound phone call from a physical smartphone and an outbound dial script.
-- **Scope & Plan**:
-  1. Setup Microsoft-signed SSH tunnel to avoid Windows Defender Application Control (WDAC) `.exe` blocks:
-     `ssh -p 443 -R0:localhost:8000 a.pinggy.io` or `ssh -R 80:localhost:8000 localhost.run`.
-  2. Configure Twilio phone number webhook with the public HTTPS URL (`/api/v1/telephony/twilio/incoming`).
-  3. Place a live inbound call from a mobile phone, speak in Telugu, test barge-in, hang up, and verify the `calls`, `call_turns`, and `call_events` in PostgreSQL.
-  4. Build outbound dialing script (`apps/gateway/scripts/outbound_call.py`) making Twilio dial a verified phone number and connecting to the Telugu voice agent.
-  5. Post-KYC: Add Exotel and Plivo provider adapters.
+#### What Exists & Has Been Built:
+1. **Zero-Cost Mock / Live Provider Switch**:
+   - `api.config.Settings`: Added `USE_MOCK_PROVIDERS: bool` and `TEST_PHONE_NUMBER: Optional[str]`.
+   - `apps/api/src/api/routes/telephony.py`: Dynamically selects `MockSTTProvider`, `MockLLMProvider`, and `MockTTSProvider` when `USE_MOCK_PROVIDERS=true` or when no Sarvam key is present, guaranteeing zero-cost telephony verification before running live Sarvam credits.
+2. **Explicit Stage Logging & Barge-In Traceability**:
+   - Added distinct, searchable emoji log markers across all call stages:
+     - `📞 [WEBHOOK RECEIVED]` (Incoming call webhook hit)
+     - `✅ [SIGNATURE OK]` (HMAC-SHA1 Twilio signature validated)
+     - `🚀 [STREAM STARTED]` (WebSocket accepted & start event parsed)
+     - `🔊 [FIRST AUDIO SENT]` (TTS greeting / response chunk streamed)
+     - `⚡ [BARGE-IN DETECTED]` (Caller speech detected during playback)
+     - `⏹️ [STREAM STOP]` (Twilio stop event received)
+     - `📊 [STATUS CALLBACK]` (Twilio lifecycle status event recorded)
+3. **OpenSSH Reverse Tunneling (WDAC-Compliant, No .exe Downloads)**:
+   - Configured Microsoft-signed OpenSSH reverse tunnel via Pinggy (`ssh -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -p 443 -R0:127.0.0.1:8000 a.pinggy.io`) forwarding directly to `127.0.0.1:8000`.
+   - Eliminates Windows Defender Application Control (WDAC) blocks on third-party tunnel binaries (`ngrok.exe`, `cloudflared.exe`).
+   - Automatically synchronizes `PUBLIC_BASE_URL` in `.env` with the active tunnel URL.
+4. **Outbound Call Dispatcher Script** (`apps/gateway/scripts/outbound_call.py`):
+   - Implemented using Python standard library (`urllib.request` / `urllib.parse`), eliminating async stream type conflicts.
+   - Automatically resolves the active Telugu agent from PostgreSQL under Row-Level Security (`set_current_org_id`), generates signed short-lived stream tokens (`create_stream_token`), and registers the call record.
+   - Implements two-tier parameter dispatch: attempts standard Twilio REST parameters first (`TimeLimit="180"`, `StatusCallback`), and automatically falls back to trial-compliant parameters (`To`, `From`, `Url`) when Twilio trial accounts reject advanced REST options.
+5. **Call Latency & Turn Reporting Script** (`apps/gateway/scripts/report_call_latencies.py`):
+   - Connects to PostgreSQL under RLS, queries the latest call or specific `call_id`, and formats per-turn latencies (STT latency, LLM TTFT, TTS latency) and lifecycle events into an ASCII benchmark table.
+6. **Documentation & Twilio Troubleshooting Guide** (`README.md`):
+   - Added Section 6 covering OpenSSH reverse tunneling, exact Twilio Console webhook configuration, and an error code guide (403 Forbidden signature mismatches, 11200 HTTP retrieval failure, 12100 TwiML schema errors, 31920 WebSocket handshake failures, 21211/21608 trial unverified numbers, 180s TimeLimit).
+7. **Automated Testing & Code Quality**:
+   - 27 unit tests passing in <2s (`python -m pytest -v`).
+   - Ruff linting: 0 errors (`python -m ruff check --no-cache .`).
+   - Mypy type-checking: 0 errors across 25 source files (`python -m mypy apps/api/src packages/shared apps/gateway/providers`).
+
+#### Diagnostics & Key Findings (Phase 2B):
+- **Twilio Trial Account Constraints**: Twilio trial accounts reject REST API parameters like `TimeLimit`, `StatusCallback`, and inline `Twiml`, returning HTTP 400. Solution: Outbound calls pass `Url` pointing to `/api/v1/telephony/twilio/incoming`, where the 180s duration cap is enforced by the pipeline watchdog (`_run_watchdog`), and `<Connect action="/api/v1/telephony/twilio/status" method="POST">` in TwiML captures call completion callbacks.
+- **Indian Carrier Spam Protection on Outbound Calls**: Outbound calls dispatched from US Twilio numbers (`+1 737...`) to Indian mobile numbers (`+91 707...`) are screened and auto-forwarded by carrier spam/DND filters within 4 seconds (`forwarded_from: +917075765097, answered_by: null`). Inbound calls (user calling Twilio from their mobile phone) bypass carrier robocall spam filters completely.
+- **Windows Socket Isolation & Asyncio**: On Windows, Standard Sandbox Mode blocks loopback socket connections (`[WinError 10013]`). Because Python's `asyncio` on Windows creates a loopback socket pair for its internal self-pipe, commands running `asyncio` event loops or test suites run with `BypassSandbox: true`.
+
+#### How to Run / Verify Phase 2B:
+```bash
+# 1. Run unit tests
+python -m pytest -v
+
+# 2. Check latest call latencies and lifecycle events
+python apps/gateway/scripts/report_call_latencies.py
+
+# 3. Run outbound call dispatcher (to TEST_PHONE_NUMBER in .env)
+python apps/gateway/scripts/outbound_call.py
+
+# 4. Dial inbound:
+# Configure Twilio Console with https://<active-tunnel>/api/v1/telephony/twilio/incoming
+# Dial +1 (737) 250-8034 from your phone
+```
+
+#### Remaining for Phase 2B Sign-Off:
+1. Complete live phone call (Test 1: Zero-cost mock pipeline; Test 2: Live Sarvam AI in Telugu).
+2. Report per-turn latency benchmark table from PostgreSQL (`report_call_latencies.py`).
+3. Final phase review and commit.
 
 ---
 
@@ -190,7 +237,7 @@ python apps/gateway/scripts/test_twilio_client.py --live
 - [x] **Phase 0**: Monorepo Foundation, Docker Compose, Initial Identity Schema & Migrations, CI
 - [x] **Phase 1**: Provider Abstraction Layer & Sarvam Voice Adapters (STT, LLM, TTS)
 - [x] **Phase 2A**: Telephony Abstraction, Twilio Adapter, Database Schema & Fake-Caller Testing
-- [ ] **Phase 2B**: Live Telephony Calls (Tunnel, Inbound/Outbound Phone Verification)
+- [ ] **Phase 2B**: Live Telephony Calls (Tunnel, Inbound/Outbound Phone Verification - ~85% complete)
 - [ ] **Phase 3**: Real-Time Voice Streaming Gateway (`apps/gateway` WebSockets & Barge-In)
 - [ ] **Phase 4**: Database Schema Expansion (Agents, Knowledge Base, Telephony, Campaigns, Calls, Billing from `docs/schema/`)
 - [ ] **Phase 5**: Management REST API (`apps/api` - Auth, Org Multi-Tenancy, Agent Management, Telephony Routing)

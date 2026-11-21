@@ -95,6 +95,7 @@ class TelephonyVoicePipeline:
         self.mark_to_text: dict[str, str] = {}
         self.last_confirmed_text = ""
         self.current_agent_turn_text = ""
+        self.first_audio_sent = False
 
         # Timers & lifecycle
         self.call_start_time = time.monotonic()
@@ -166,7 +167,7 @@ class TelephonyVoicePipeline:
 
     async def _handle_barge_in(self) -> None:
         """Handles user interruption: sends clear to provider, cancels synthesis, and truncates history."""
-        logger.info(f"⚡ [BARGE-IN] Detected on call {self.call_id}! Flushing playback buffer.")
+        logger.info(f"⚡ [BARGE-IN DETECTED] Interruption detected on call {self.call_id}! Flushing playback buffer.")
         self.is_agent_speaking = False
         self.consecutive_barge_in_frames = 0
 
@@ -320,6 +321,9 @@ class TelephonyVoicePipeline:
             b64_frame = base64.b64encode(frame).decode("utf-8")
             media_msg = self.telephony.format_media_chunk(self.stream_sid, b64_frame)
             await self.send_ws_message(media_msg)
+            if not self.first_audio_sent:
+                self.first_audio_sent = True
+                logger.info(f"🔊 [FIRST AUDIO SENT] First audio chunk dispatched to caller (streamSid={self.stream_sid})")
             # 20ms frame pacing
             await asyncio.sleep(0.018)
 
@@ -375,7 +379,7 @@ class TelephonyVoicePipeline:
         self.is_call_active = False
 
         duration_sec = int(time.monotonic() - self.call_start_time)
-        logger.info(f"Ending call {self.call_id}: reason='{reason}', duration={duration_sec}s")
+        logger.info(f"📴 [CALL ENDED] Call {self.call_id} ended: reason='{reason}', duration={duration_sec}s")
 
         # Cancel all background tasks
         for task in self.background_tasks:

@@ -19,6 +19,7 @@ class TwilioTelephonyProvider:
         call_id: uuid.UUID | str,
         agent_id: uuid.UUID | str,
         token: str,
+        status_callback_url: str | None = None,
     ) -> str:
         """
         Generates standard TwiML with <Connect><Stream> directing Twilio to our WebSocket endpoint.
@@ -28,11 +29,12 @@ class TwilioTelephonyProvider:
         esc_token = escape(str(token))
         esc_call_id = escape(str(call_id))
         esc_agent_id = escape(str(agent_id))
+        action_attr = f' action="{escape(status_callback_url)}" method="POST"' if status_callback_url else ""
 
         return (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             "<Response>\n"
-            "  <Connect>\n"
+            f"  <Connect{action_attr}>\n"
             f'    <Stream url="{esc_url}">\n'
             f'      <Parameter name="token" value="{esc_token}"/>\n'
             f'      <Parameter name="call_id" value="{esc_call_id}"/>\n'
