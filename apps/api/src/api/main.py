@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from api.config import get_settings
 from api.logging import setup_logging
 from api.routes.health import router as health_router
+from api.routes.telephony import router as telephony_router
 
 settings = get_settings()
 setup_logging(service_name=settings.SERVICE_NAME, log_level=settings.LOG_LEVEL)
@@ -40,6 +41,7 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(health_router)
+    app.include_router(telephony_router)
     return app
 
 

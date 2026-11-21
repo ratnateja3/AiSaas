@@ -202,6 +202,11 @@ class LocalVoicePipeline:
         self.speaker_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
         self.active_turn_cancel: asyncio.Event = asyncio.Event()
 
+        # Playback & Echo Guard state
+        self.is_playing: bool = False
+        self.last_playback_end_time: float = 0.0
+        self.echo_guard_cooldown_ms: int = 800
+
         # Session Recording setup
         self.turn_counter = 0
         self.session_dir: Path | None = None
@@ -246,12 +251,17 @@ class LocalVoicePipeline:
                 continue
 
             try:
-                await loop.run_in_executor(None, output_stream.write, chunk)
+                if not self.active_turn_cancel.is_set():
+                    self.is_playing = True
+                    await loop.run_in_executor(None, output_stream.write, chunk)
             except Exception as e:
                 if self.debug:
                     print(f"\n[DEBUG Playback Error] {e}", file=sys.stderr)
             finally:
                 self.speaker_queue.task_done()
+                if self.speaker_queue.empty():
+                    self.is_playing = False
+                    self.last_playback_end_time = time.monotonic()
 
     def clear_speaker_queue(self) -> None:
         """Immediately drains pending audio from the speaker queue (barge-in)."""
@@ -261,6 +271,20 @@ class LocalVoicePipeline:
                 self.speaker_queue.task_done()
             except asyncio.QueueEmpty:
                 break
+        self.is_playing = False
+        self.last_playback_end_time = time.monotonic()
+
+    def flush_mic_queue(self) -> None:
+        """Flushes all queued audio frames from the mic queue (echo guard)."""
+        count = 0
+        while not self.mic_queue.empty():
+            try:
+                self.mic_queue.get_nowait()
+                count += 1
+            except asyncio.QueueEmpty:
+                break
+        if count > 0 and self.debug:
+            print(f"  [ECHO GUARD] Flushed {count} buffered mic frames.", flush=True)
 
     def _print_startup_info(self) -> None:
         """Prints detailed audio device and pipeline configuration at startup."""
@@ -350,13 +374,14 @@ class LocalVoicePipeline:
                 playback_task.cancel()
 
     async def _process_turn(self) -> None:
-        """Orchestrates a single conversational turn."""
+        """Orchestrates a single conversational turn with live STT streaming, echo guard, and barge-in."""
         self.vad.reset()
         stt_audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
 
         turn_user_pcm = bytearray()
         turn_agent_pcm = bytearray()
         is_in_turn = False
+        stt_task: asyncio.Task[str] | None = None
 
         t_last_speech: float = 0.0
         t_eos_trigger: float = 0.0
@@ -366,24 +391,33 @@ class LocalVoicePipeline:
         else:
             print("  [DEBUG] Mic stream listening... Speak into microphone to trigger turn.", flush=True)
 
-        # 1. Capture microphone frames and evaluate VAD
+        async def _run_stt_stream() -> str:
+            async def stt_stream_gen() -> AsyncIterator[bytes]:
+                while True:
+                    chunk = await stt_audio_queue.get()
+                    if chunk is None:
+                        break
+                    yield chunk
+
+            transcript = ""
+            try:
+                async for event in self.stt.stream_transcribe(stt_stream_gen(), language_code=self.language_code):
+                    if event.event_type == "partial":
+                        print(f"\r  [STT Partial] {event.text}", end="", flush=True)
+                    elif event.event_type == "final":
+                        transcript = event.text.strip()
+                        break
+            except Exception as err:
+                print(f"\n  [STT Error] {err}", file=sys.stderr)
+            return transcript
+
+        # 1. Capture microphone frames, evaluate VAD, and stream STT live
         while True:
             frame = await self.mic_queue.get()
 
-            # Barge-in check while agent is speaking
-            if self.barge_in.is_agent_speaking:
-                if not self.ignore_mic_during_tts:
-                    interrupted = self.barge_in.process_mic_frame(frame)
-                    if interrupted:
-                        print("\n⚡ [BARGE-IN] User interruption detected! Aborting agent speech...", flush=True)
-                        self.active_turn_cancel.set()
-                        self.clear_speaker_queue()
-                        self.barge_in.stop_agent_speech()
-                        # Immediately start new user turn with this frame
-                        is_in_turn = True
-                        turn_user_pcm.extend(frame)
-                        await stt_audio_queue.put(frame)
-                        continue
+            # Echo Guard check: Ignore mic frames while TTS is playing or in 800ms hangover
+            now_t = time.monotonic()
+            if self.is_playing or (self.ignore_mic_during_tts and (now_t - self.last_playback_end_time < 0.8)):
                 continue
 
             # Real-time debug meter display during idle/listening
@@ -405,7 +439,8 @@ class LocalVoicePipeline:
                     is_in_turn = True
                     if self.debug:
                         sys.stdout.write("\n")
-                    print("  [VAD] User started speaking...", flush=True)
+                    print("  [VAD] User started speaking (streaming live to STT)...", flush=True)
+                    stt_task = asyncio.create_task(_run_stt_stream())
                 turn_user_pcm.extend(frame)
                 await stt_audio_queue.put(frame)
 
@@ -420,26 +455,10 @@ class LocalVoicePipeline:
                     await stt_audio_queue.put(None)
                     break
 
-        # 2. Stream STT to get user's transcript
-        async def stt_stream_gen() -> AsyncIterator[bytes]:
-            while True:
-                chunk = await stt_audio_queue.get()
-                if chunk is None:
-                    break
-                yield chunk
-
-        print("  [STT] Transcribing user utterance...", flush=True)
+        # 2. Await Real-Time STT final result
         user_transcript = ""
-
-        try:
-            async for event in self.stt.stream_transcribe(stt_stream_gen(), language_code=self.language_code):
-                if event.event_type == "partial":
-                    print(f"\r  [STT Partial] {event.text}", end="", flush=True)
-                elif event.event_type == "final":
-                    user_transcript = event.text.strip()
-                    break
-        except Exception as err:
-            print(f"\n  [STT Error] {err}", file=sys.stderr)
+        if stt_task is not None:
+            user_transcript = await stt_task
 
         t_stt_final = time.monotonic()
 
@@ -450,7 +469,7 @@ class LocalVoicePipeline:
             print("  [INFO] Empty transcript received. Resuming listening...\n")
             return
 
-        # 3. Stream Conversational LLM -> TTS
+        # 3. Stream Conversational LLM -> TTS with Active Playback & Barge-In Monitoring
         self.conversation_history.append({"role": "user", "content": user_transcript})
         self.active_turn_cancel.clear()
 
@@ -463,65 +482,130 @@ class LocalVoicePipeline:
 
         self.barge_in.reset()
         self.barge_in.start_agent_speech(start_time=time.monotonic())
+        self.vad.freeze_adaptation()  # Freeze VAD noise floor during playback
+        self.is_playing = True
 
-        async def token_generator() -> AsyncIterator[str]:
-            nonlocal t_first_token
-            try:
-                async for token in self.llm.stream_complete(self.conversation_history, max_tokens=150):
+        playback_done_event = asyncio.Event()
+        interrupted = False
+
+        async def _synthesize_and_stream() -> None:
+            nonlocal t_first_token, t_first_audio, t_speaker_start
+            async def token_generator() -> AsyncIterator[str]:
+                nonlocal t_first_token
+                try:
+                    async for token in self.llm.stream_complete(self.conversation_history, max_tokens=150):
+                        if self.active_turn_cancel.is_set():
+                            break
+                        if t_first_token is None:
+                            t_first_token = time.monotonic()
+                        yield token
+                except asyncio.CancelledError:
+                    pass
+
+            async def clause_generator() -> AsyncIterator[str]:
+                nonlocal spoken_clauses
+                async for clause in chunker.chunk_stream(token_generator()):
                     if self.active_turn_cancel.is_set():
                         break
-                    if t_first_token is None:
-                        t_first_token = time.monotonic()
-                    yield token
+                    spoken_clauses.append(clause)
+                    est_duration = max(0.8, len(clause) / 12.0)
+                    self.barge_in.register_clause(clause, est_duration)
+                    yield clause
+
+            try:
+                async for audio_chunk in self.tts.stream_synthesize(
+                    clause_generator(),
+                    language_code=self.language_code,
+                    speaker=self.speaker,
+                ):
+                    if self.active_turn_cancel.is_set():
+                        break
+
+                    now = time.monotonic()
+                    if t_first_audio is None:
+                        t_first_audio = now
+                    if t_speaker_start is None:
+                        t_speaker_start = now
+
+                    turn_agent_pcm.extend(audio_chunk)
+                    await self.speaker_queue.put(audio_chunk)
+
+                # Wait for all queued audio chunks to finish playing through the speaker
+                if not self.active_turn_cancel.is_set():
+                    await self.speaker_queue.join()
+
+            except asyncio.CancelledError:
+                pass
+            except Exception as tts_err:
+                print(f"\n  [TTS Error] {tts_err}", file=sys.stderr)
+            finally:
+                playback_done_event.set()
+
+        async def _monitor_mic_during_playback() -> None:
+            nonlocal interrupted
+            while not playback_done_event.is_set():
+                try:
+                    mic_frame = await asyncio.wait_for(self.mic_queue.get(), timeout=0.05)
+                except TimeoutError:
+                    continue
+
+                if self.ignore_mic_during_tts:
+                    # Echo guard: drop mic frames completely during active agent speech
+                    continue
+
+                # Headphones mode: check for user barge-in interruption
+                if self.barge_in.process_mic_frame(mic_frame):
+                    interrupted = True
+                    print("\n⚡ [BARGE-IN] Interruption detected! Stopping playback and cancelling tasks...", flush=True)
+                    self.active_turn_cancel.set()
+                    self.clear_speaker_queue()
+                    playback_done_event.set()
+                    break
+
+        synth_task = asyncio.create_task(_synthesize_and_stream())
+        monitor_task = asyncio.create_task(_monitor_mic_during_playback())
+
+        await playback_done_event.wait()
+
+        # Cancel tasks if still running
+        if not synth_task.done():
+            synth_task.cancel()
+            try:
+                await synth_task
             except asyncio.CancelledError:
                 pass
 
-        async def clause_generator() -> AsyncIterator[str]:
-            nonlocal spoken_clauses
-            async for clause in chunker.chunk_stream(token_generator()):
-                if self.active_turn_cancel.is_set():
-                    break
-                spoken_clauses.append(clause)
-                est_duration = max(0.8, len(clause) / 12.0)
-                self.barge_in.register_clause(clause, est_duration)
-                yield clause
+        if not monitor_task.done():
+            monitor_task.cancel()
+            try:
+                await monitor_task
+            except asyncio.CancelledError:
+                pass
 
-        try:
-            async for audio_chunk in self.tts.stream_synthesize(
-                clause_generator(),
-                language_code=self.language_code,
-                speaker=self.speaker,
-            ):
-                if self.active_turn_cancel.is_set():
-                    break
+        self.is_playing = False
+        self.last_playback_end_time = time.monotonic()
+        self.barge_in.stop_agent_speech()
 
-                now = time.monotonic()
-                if t_first_audio is None:
-                    t_first_audio = now
-                if t_speaker_start is None:
-                    t_speaker_start = now
-
-                turn_agent_pcm.extend(audio_chunk)
-                await self.speaker_queue.put(audio_chunk)
-
-            await self.speaker_queue.put(None)
-
-        except asyncio.CancelledError:
-            pass
-        except Exception as tts_err:
-            print(f"\n  [TTS Error] {tts_err}", file=sys.stderr)
-
-        # 4. Handle Barge-In Text Truncation
-        if self.active_turn_cancel.is_set():
-            interrupted_text = self.barge_in.get_spoken_text_on_interruption()
-            full_assistant_reply = interrupted_text + " [interrupted]"
+        # 4. Handle Barge-In Text Truncation & History
+        if interrupted:
+            spoken_text = self.barge_in.get_spoken_text_on_interruption()
+            full_assistant_reply = (spoken_text + " [interrupted]").strip()
+            print(f"  [BARGE-IN] Truncated assistant response kept in history: \"{spoken_text}\"")
         else:
             full_assistant_reply = " ".join(spoken_clauses)
 
-        # Prompt 2: Clean output "Agent: ..."
         print(f"Agent: {full_assistant_reply}\n")
         self.conversation_history.append({"role": "assistant", "content": full_assistant_reply})
-        self.barge_in.stop_agent_speech()
+
+        # Echo Guard Post-Playback Cooldown:
+        if self.ignore_mic_during_tts and not interrupted:
+            if self.debug:
+                print("  [ECHO GUARD] 800ms post-playback cooldown active...", flush=True)
+            await asyncio.sleep(0.800)
+            self.flush_mic_queue()
+
+        # Unfreeze VAD noise floor
+        self.vad.unfreeze_adaptation()
 
         # 5. Print Detailed Latency Dashboard
         t_ft = t_first_token or t_stt_final

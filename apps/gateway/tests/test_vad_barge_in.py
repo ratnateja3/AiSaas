@@ -1,4 +1,5 @@
 import numpy as np
+
 from apps.gateway.providers.vad import BargeInController, EnergyVAD, VoiceActivityDetector
 
 
@@ -27,6 +28,37 @@ def test_energy_vad_silence_and_speech():
     # Active clear speech tone (e.g. amplitude 3000)
     loud_speech = make_pcm_frame(amplitude=3000)
     assert vad.is_speech(loud_speech)
+
+
+def test_energy_vad_freeze_noise_floor():
+    vad = EnergyVAD(sample_rate=16000, frame_duration_ms=30, initial_noise_rms=35.0)
+
+    # In un-frozen mode, silence lowers/adapts the noise floor
+    silence = make_pcm_frame(amplitude=0)
+    vad.get_metrics(silence)
+    assert vad.noise_rms != 35.0  # Adapts down towards 0
+
+    # Freeze adaptation
+    vad.noise_rms = 40.0
+    vad.freeze_adaptation()
+    assert vad.noise_floor_frozen is True
+
+    # Process multiple loud frames while frozen
+    loud = make_pcm_frame(amplitude=3500)
+    for _ in range(10):
+        vad.get_metrics(loud)
+    assert vad.noise_rms == 40.0  # Must not change while frozen!
+
+    # Process multiple silence frames while frozen
+    for _ in range(10):
+        vad.get_metrics(silence)
+    assert vad.noise_rms == 40.0  # Must not change while frozen!
+
+    # Unfreeze and verify it adapts again
+    vad.unfreeze_adaptation()
+    assert vad.noise_floor_frozen is False
+    vad.get_metrics(silence)
+    assert vad.noise_rms < 40.0
 
 
 def test_voice_activity_detector_onset_and_eos():
@@ -79,6 +111,51 @@ def test_voice_activity_detector_onset_and_eos():
     assert is_eos
     assert detector.eos_time == t
     assert detector.eos_time > detector.last_speech_time
+
+
+def test_voice_activity_detector_400ms_silence_and_pauses():
+    """Verify that a 400ms silence timeout preserves short pauses (e.g. 300ms) but triggers at >=400ms."""
+    detector = VoiceActivityDetector(
+        sample_rate=16000,
+        frame_duration_ms=30,
+        min_speech_frames=3,
+        silence_timeout_ms=400,
+    )
+    # 400ms // 30ms = 13 frames for EOS
+    assert detector.silence_frames_for_eos == 13
+
+    silence = make_pcm_frame(amplitude=0)
+    speech = make_pcm_frame(amplitude=4000)
+    t = 2000.0
+
+    # User speaks 3 frames to trigger speech onset
+    for _ in range(3):
+        t += 0.03
+        is_speaking, is_eos = detector.process_frame(speech, current_time=t)
+    assert is_speaking and not is_eos
+
+    # User pauses for 300ms (10 frames) - must NOT cut off!
+    for _ in range(10):
+        t += 0.03
+        is_speaking, is_eos = detector.process_frame(silence, current_time=t)
+        assert is_speaking and not is_eos, "Short 300ms pause should not trigger EOS at 400ms timeout"
+
+    # User continues speaking
+    for _ in range(3):
+        t += 0.03
+        is_speaking, is_eos = detector.process_frame(speech, current_time=t)
+    assert is_speaking and not is_eos
+
+    # User now stops speaking for 13 frames (390ms-400ms) -> triggers EOS!
+    for i in range(12):
+        t += 0.03
+        is_speaking, is_eos = detector.process_frame(silence, current_time=t)
+        assert is_speaking and not is_eos, f"Premature EOS at frame {i+1}"
+
+    # Frame 13 of silence triggers EOS
+    t += 0.03
+    is_speaking, is_eos = detector.process_frame(silence, current_time=t)
+    assert not is_speaking and is_eos
 
 
 def test_barge_in_controller_detection_and_text_truncation():

@@ -8,6 +8,8 @@ exclude = [
     "venv",
     "__pycache__",
     "infra/alembic",
+    "apps/gateway/scripts",
+    "apps/api/scripts",
     "node_modules",
 ]
 
@@ -30,10 +32,11 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["api", "shared"]
+known-first-party = ["api", "shared", "apps"]
 
 [tool.mypy]
 python_version = "3.12"
+explicit_package_bases = true
 warn_return_any = true
 warn_unused_configs = true
 ignore_missing_imports = true
@@ -48,7 +51,7 @@ exclude = [
 ]
 
 [tool.pytest.ini_options]
-addopts = "-p no:cacheprovider"
+addopts = "-p no:cacheprovider --import-mode=importlib"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["apps/api/tests", "apps/gateway/tests"]

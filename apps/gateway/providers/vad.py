@@ -24,6 +24,15 @@ class EnergyVAD:
         self.noise_rms = initial_noise_rms
         self.snr_threshold = snr_threshold
         self.min_speech_rms = min_speech_rms
+        self.noise_floor_frozen: bool = False
+
+    def freeze_adaptation(self) -> None:
+        """Freezes noise floor adaptation (e.g. during agent audio playback)."""
+        self.noise_floor_frozen = True
+
+    def unfreeze_adaptation(self) -> None:
+        """Resumes ambient noise floor adaptation."""
+        self.noise_floor_frozen = False
 
     def get_metrics(self, pcm_frame: bytes) -> tuple[float, float, float, bool]:
         """
@@ -41,12 +50,13 @@ class EnergyVAD:
         dynamic_threshold = max(self.noise_rms * self.snr_threshold, self.min_speech_rms)
         speech_detected = rms > dynamic_threshold
 
-        if not speech_detected:
-            # Update ambient noise floor with exponential moving average
-            self.noise_rms = 0.95 * self.noise_rms + 0.05 * rms
-        else:
-            # Slight upward adaptation on sustained speech
-            self.noise_rms = 0.995 * self.noise_rms + 0.005 * (rms * 0.1)
+        if not self.noise_floor_frozen:
+            if not speech_detected:
+                # Update ambient noise floor with exponential moving average
+                self.noise_rms = 0.95 * self.noise_rms + 0.05 * rms
+            else:
+                # Slight upward adaptation on sustained speech
+                self.noise_rms = 0.995 * self.noise_rms + 0.005 * (rms * 0.1)
 
         return rms, self.noise_rms, dynamic_threshold, speech_detected
 
@@ -90,12 +100,20 @@ class VoiceActivityDetector:
         self.is_speaking = False
         self.consecutive_speech_frames = 0
         self.consecutive_silence_frames = 0
-        self.silence_frames_for_eos = int(silence_timeout_ms / frame_duration_ms)
+        self.silence_frames_for_eos = max(1, int(silence_timeout_ms / frame_duration_ms))
 
         # Monotonic timestamps
         self.speech_start_time: float | None = None
         self.last_speech_time: float | None = None
         self.eos_time: float | None = None
+
+    def freeze_adaptation(self) -> None:
+        """Freezes noise floor tracking in the underlying VAD."""
+        self.vad.freeze_adaptation()
+
+    def unfreeze_adaptation(self) -> None:
+        """Unfreezes noise floor tracking in the underlying VAD."""
+        self.vad.unfreeze_adaptation()
 
     def reset(self) -> None:
         """Resets detector state for the next user turn."""
@@ -171,6 +189,14 @@ class BargeInController:
         self.is_agent_speaking = False
         self.agent_speech_start_time: float | None = None
         self.spoken_clauses: list[dict[str, Any]] = []
+
+    def freeze_adaptation(self) -> None:
+        """Freezes noise floor tracking in the underlying VAD."""
+        self.vad.freeze_adaptation()
+
+    def unfreeze_adaptation(self) -> None:
+        """Unfreezes noise floor tracking in the underlying VAD."""
+        self.vad.unfreeze_adaptation()
 
     def reset(self) -> None:
         """Reset state and clear registered clauses."""

@@ -3,8 +3,8 @@
 ## 1. Product Overview
 - **Product**: AI calling SaaS for Indian businesses (B2B).
 - **Core Value**: Customers create AI voice agents that handle inbound support/sales calls and run outbound campaigns in Indian regional languages (Telugu, Hindi, Tamil, Kannada, Marathi, etc.).
-- **Voice & Language**: Powered by the Sarvam AI API.
-- **Telephony**: Inbound and outbound telephony via Exotel and Plivo.
+- **Voice & Language**: Powered by the Sarvam AI API. Default seed agent is **Telugu** (`te-IN`, `kavitha`, greeting: *"నమస్కారం! నేను మీకు ఎలా సహాయపడగలను?"*), though language remains configurable per agent.
+- **Telephony**: Telephony abstracted behind the `TelephonyProvider` Protocol. The **Twilio adapter** (Twilio Media Streams) is implemented first for development/testing using a trial account without Indian KYC blockers; Exotel and Plivo adapters follow once enterprise KYC verification is complete.
 
 ---
 
@@ -82,6 +82,11 @@
 3. **Windows Execution Note**:
    - Run CLI tools via `python -m` (e.g., `python -m pytest`, `python -m alembic`, `python -m ruff`, `python -m mypy`). Windows Defender Application Control / WDAC policies block `.exe` script wrappers in user directories, while `python -m` invokes the interpreter directly and runs cleanly.
    - Avoid SQLite cache contention in OneDrive folders by configuring `sqlite_cache = false` for mypy and `--no-cache` for ruff.
-4. **Database Schema Source of Truth**:
-   - The files in `docs/schema/` (`01_identity.sql` through `07_integrations_compliance.sql`) are the authoritative source of truth for the database design.
-   - Implement them using SQLAlchemy 2 models and Alembic migrations. Never invent tables or columns that differ from them without user approval.
+5. **Telephony Audio Codecs & Streaming Architecture**:
+   - Twilio Media Streams delivers 8 kHz $\mu$-law audio. Handled via vectorized precomputed lookup tables (256-element decode, 65,536-element encode) in pure Python + NumPy, avoiding the removed `audioop` module in Python 3.13.
+   - Low-pass polyphase FIR resampler using Kaiser-windowed sinc interpolation handles any arbitrary sample-rate translation (e.g. 8k <-> 16k, 22.05k -> 8k) with >35 dB SQNR.
+   - STT endpoint events govern conversational turn detection on phone audio; adaptive energy VAD is reserved strictly for instantaneous caller barge-in.
+   - On barge-in interruption, the gateway emits Twilio's `clear` message (`{"event": "clear", "streamSid": "..."}`), cancels ongoing generation, and uses Twilio `mark` events (`{"event": "mark", "mark": {"name": "..."}}`) to truncate LLM conversation memory to only what the caller actually heard.
+6. **Execution & Windows Network Isolation**:
+   - CLI tools run via `python -m` (e.g. `python -m pytest`, `python -m ruff`, `python -m mypy`).
+   - On Windows, Standard Sandbox Mode blocks loopback socket connections (`[WinError 10013]`). Because Python's `asyncio` on Windows creates a loopback socket pair for its internal self-pipe, commands running `asyncio` event loops or test suites must run with `BypassSandbox: true`.

@@ -37,7 +37,11 @@ class Settings(BaseSettings):
     # Sarvam AI
     SARVAM_API_KEY: Optional[str] = None
 
-    # Telephony
+    # Telephony (Twilio / Exotel / Plivo)
+    TWILIO_ACCOUNT_SID: Optional[str] = None
+    TWILIO_AUTH_TOKEN: Optional[str] = None
+    TWILIO_PHONE_NUMBER: Optional[str] = None
+
     EXOTEL_API_KEY: Optional[str] = None
     EXOTEL_API_TOKEN: Optional[str] = None
     EXOTEL_SUB_DOMAIN: Optional[str] = "api.exotel.com"
@@ -45,6 +49,11 @@ class Settings(BaseSettings):
 
     PLIVO_AUTH_ID: Optional[str] = None
     PLIVO_AUTH_TOKEN: Optional[str] = None
+
+    # Public URLs & Security
+    PUBLIC_BASE_URL: str = "http://localhost:8000"
+    SECRET_KEY: str = "dev-sarvam-secret-key-32-chars-minimum"
+    USE_MOCK_PROVIDERS: bool = False
 
     model_config = SettingsConfigDict(
         env_file=(_root_env, _local_env),

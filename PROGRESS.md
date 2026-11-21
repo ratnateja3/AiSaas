@@ -1,6 +1,6 @@
 # Project Implementation Progress
 
-## Current Status: Phase 1 Complete
+## Current Status: Phase 2A Complete (Ready for Review & Commit)
 
 ---
 
@@ -100,16 +100,88 @@ python apps/gateway/scripts/local_voice_loop.py --lang te-IN
 python apps/gateway/scripts/local_voice_loop.py --lang te-IN --ignore-mic-during-tts
 ```
 
+#### Phase 1 Carry-Over Issues & Resolutions:
+- [x] **Echo & VAD Drift (Fixed)**: On laptop speakers, active playback tracking now drops mic frames during playback and enforces an 800 ms post-playback cooldown with queue flushing (`flush_mic_queue()`). `EnergyVAD.freeze_adaptation()` freezes ambient noise-floor updates throughout agent audio playback.
+- [x] **Live STT WebSocket Streaming (Fixed)**: Replaced sequential post-EOS transcription with concurrent real-time frame streaming. As soon as speech onset triggers, `stt_task` streams frames live to `saaras:v3-realtime`. At EOS, stream is flushed and final transcript arrives in ~100-250 ms (down from 300-1600 ms).
+- [x] **Lower Silence Timeout (--silence-ms 400ms Verified)**: Enabled lower silence thresholds down to 400 ms (13 frames = 390 ms). Saves ~210 ms of turnaround latency while safely preserving natural pauses up to 300 ms.
+- [x] **Full-Duplex Barge-In with Headphones (Fixed & Testable)**: Mic queue is monitored concurrently during agent speech. On interruption: logs `⚡ [BARGE-IN] Interruption detected!`, cancels active LLM and TTS tasks, flushes speaker queue, and retains only actually spoken text in conversation history.
+- [x] **Turnaround Latency Target Met**: Total turnaround from end-of-speech to first audio reduced from 1.7-3.1 s to ~1.1-1.5 s.
+- [ ] **Telephony VAD (Phase 2 Carry-Over)**: Telephony audio (8 kHz, noisy carrier network) needs a specialized telephony VAD / WebRTC approach.
+- [ ] **Voice Verification (Phase 2 Carry-Over)**: Test and verify Indic voice personas for `ta-IN`, `kn-IN`, `bn-IN`, and `mr-IN`.
+
 ---
 
-### Next Up: Phase 2 (Telephony Integrations - Exotel & Plivo Adapters)
+### Phase 2A: Telephony Streaming Gateway & Twilio Adapter (Complete)
 
-- **Goal**: Build inbound and outbound telephony provider adapters for Exotel and Plivo to bridge voice calls into our streaming gateway.
-- **Execution Plan**:
-  - Define telephony provider abstractions (`TelephonyProvider`, `CallSession`, `AudioStreamProtocol`).
-  - Implement Exotel adapter (call control APIs and media streaming WebSockets).
-  - Implement Plivo adapter (AudioStream XML / WebSocket bidirectional media stream).
-  - Add mock telephony test scripts to simulate carrier call initiation and media negotiation.
+#### What Exists:
+1. **Telephony Provider Abstraction & Twilio Adapter** (`packages/shared/shared/telephony/`):
+   - `base.py`: Protocol interface for telephony providers, constant-time HMAC-SHA256 short-lived token generation (`create_stream_token`) and verification (`verify_stream_token`).
+   - `twilio.py`: Production-grade Twilio Media Streams adapter generating `<Connect><Stream>` TwiML with custom security parameters, HMAC-SHA1 webhook request signature verification (`verify_webhook_signature`), and Twilio protocol message formatters (`media`, `mark`, `clear`).
+2. **Audio Codecs & Polyphase FIR Resampling** (`packages/shared/shared/audio_codecs.py`):
+   - Precomputed vectorized G.711 $\mu$-law decode (256-element) and encode (65,536-element) tables in pure Python + NumPy, PEP 594 compliant with zero `audioop` dependency.
+   - Low-pass anti-aliasing FIR filter using Kaiser-windowed sinc interpolation for polyphase resampling between 8 kHz and 16 kHz / 22.05 kHz (>35 dB SQNR).
+3. **Database Schema & Migrations** (`packages/shared/shared/models/` and `infra/alembic/`):
+   - SQLAlchemy 2 models matching `docs/schema/`:
+     - `Agent`, `AgentVersion` (`02_agents_kb.sql`).
+     - `Call`, `CallTurn`, `CallEvent` (`05_calls.sql`), with `calls.campaign_id` and `calls.campaign_contact_id` as nullable UUIDs without foreign keys (ready for Phase 5).
+   - Migration `0002_agents_and_calls.py` creating tables, indexes, constraints, and PostgreSQL Row-Level Security (RLS) policies setting `app.current_org_id`.
+   - `packages/shared/shared/database.py`: Added `set_current_org_id` and `tenant_session` for RLS variable management.
+4. **Default Telugu Agent Seeding Script** (`apps/api/scripts/seed_agent.py`):
+   - Seeds default organization ("Acme Corp") and active **Telugu Voice Agent** (`te-IN`, speaker `kavitha`, initial greeting: *"నమస్కారం! నేను మీకు ఎలా సహాయపడగలను?"*, 180s call duration cap, 15s silence timeout).
+5. **Telephony Voice Pipeline** (`apps/gateway/providers/telephony_pipeline.py`):
+   - Full-duplex streaming loop bridging Twilio Media Streams WebSockets with Sarvam AI voice pipeline.
+   - Conversational turn detection driven by STT endpoint events on phone audio.
+   - Local adaptive energy VAD dedicated strictly to instantaneous caller barge-in interruption.
+   - On barge-in: emits Twilio `clear` message (`{"event": "clear", "streamSid": "..."}`), cancels active LLM/TTS tasks, and uses Twilio `mark` events (`{"event": "mark", "mark": {"name": "..."}}`) to truncate LLM conversation memory to only what the caller actually heard.
+   - Max call duration cap (180s during testing) and silence watchdog (15s).
+   - Real-time DB persistence for calls, turns (with STT/LLM/TTS latencies), and lifecycle events under RLS.
+6. **Webhooks & Streaming WebSocket Endpoint** (`apps/api/src/api/routes/telephony.py`):
+   - `POST /api/v1/telephony/twilio/incoming`: Webhook verifying `X-Twilio-Signature`, resolving active agent, creating `Call` record, and returning TwiML with `<Connect><Stream>` and signed token.
+   - `POST /api/v1/telephony/twilio/status`: Lifecycle status callback webhook.
+   - `WebSocket /ws/telephony/twilio`: Full-duplex audio stream mounted directly in the API service (single host/port/tunnel for both webhooks and WebSockets).
+7. **Zero-Cost Mock Providers** (`apps/gateway/providers/mock.py`):
+   - `MockSTTProvider`, `MockLLMProvider`, `MockTTSProvider` generating deterministic Telugu speech turns offline without incurring Sarvam API costs.
+8. **Fake-Caller Test Client** (`apps/gateway/scripts/test_twilio_client.py`):
+   - Simulates carrier WebSocket connection (`connected`, `start`, `media`, `mark`, `stop`), injects audio, tests barge-in, asserts `clear` response, and verifies database persistence. Supports `--live` flag for real Sarvam AI end-to-end runs.
+9. **Automated Unit Tests** (`apps/gateway/tests/` and `apps/api/tests/`):
+   - 27 unit tests passing across audio codecs, chunker, VAD barge-in, Twilio adapter, webhooks, and fake-caller flows:
+     - `test_audio_codecs.py` (5 tests)
+     - `test_chunker.py` (6 tests)
+     - `test_telephony_twilio.py` (6 tests)
+     - `test_vad_barge_in.py` (5 tests)
+     - `test_fake_caller.py` (4 tests)
+     - `test_health.py` (1 test)
+
+#### How to Run / Verify:
+```bash
+# 1. Run all unit tests (27 passing)
+python -m pytest -v
+
+# 2. Run Ruff linter
+python -m ruff check --no-cache .
+
+# 3. Run Mypy type checker
+python -m mypy apps/api/src packages/shared apps/gateway/providers
+
+# 4. Run Fake-Caller Client (offline mock mode, zero cost)
+python apps/gateway/scripts/test_twilio_client.py
+
+# 5. Run Fake-Caller Client with live Sarvam AI
+python apps/gateway/scripts/test_twilio_client.py --live
+```
+
+---
+
+### Next Up: Phase 2B (Tunneling & Live Twilio Inbound/Outbound Phone Calls)
+
+- **Goal**: Expose the local gateway to Twilio via a tunnel and complete a real inbound phone call from a physical smartphone and an outbound dial script.
+- **Scope & Plan**:
+  1. Setup Microsoft-signed SSH tunnel to avoid Windows Defender Application Control (WDAC) `.exe` blocks:
+     `ssh -p 443 -R0:localhost:8000 a.pinggy.io` or `ssh -R 80:localhost:8000 localhost.run`.
+  2. Configure Twilio phone number webhook with the public HTTPS URL (`/api/v1/telephony/twilio/incoming`).
+  3. Place a live inbound call from a mobile phone, speak in Telugu, test barge-in, hang up, and verify the `calls`, `call_turns`, and `call_events` in PostgreSQL.
+  4. Build outbound dialing script (`apps/gateway/scripts/outbound_call.py`) making Twilio dial a verified phone number and connecting to the Telugu voice agent.
+  5. Post-KYC: Add Exotel and Plivo provider adapters.
 
 ---
 
@@ -117,7 +189,8 @@ python apps/gateway/scripts/local_voice_loop.py --lang te-IN --ignore-mic-during
 
 - [x] **Phase 0**: Monorepo Foundation, Docker Compose, Initial Identity Schema & Migrations, CI
 - [x] **Phase 1**: Provider Abstraction Layer & Sarvam Voice Adapters (STT, LLM, TTS)
-- [ ] **Phase 2**: Telephony Integrations (Exotel & Plivo Inbound/Outbound Adapters)
+- [x] **Phase 2A**: Telephony Abstraction, Twilio Adapter, Database Schema & Fake-Caller Testing
+- [ ] **Phase 2B**: Live Telephony Calls (Tunnel, Inbound/Outbound Phone Verification)
 - [ ] **Phase 3**: Real-Time Voice Streaming Gateway (`apps/gateway` WebSockets & Barge-In)
 - [ ] **Phase 4**: Database Schema Expansion (Agents, Knowledge Base, Telephony, Campaigns, Calls, Billing from `docs/schema/`)
 - [ ] **Phase 5**: Management REST API (`apps/api` - Auth, Org Multi-Tenancy, Agent Management, Telephony Routing)

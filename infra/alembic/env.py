@@ -26,6 +26,8 @@ if env_file.is_file():
 
 from shared.models.base import Base
 import shared.models.identity  # noqa: F401
+import shared.models.agents  # noqa: F401
+import shared.models.calls  # noqa: F401
 
 config = context.config
 

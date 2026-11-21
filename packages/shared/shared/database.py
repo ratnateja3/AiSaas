@@ -1,8 +1,10 @@
 import os
+import uuid
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import Optional
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -82,6 +84,26 @@ def get_sync_session_factory() -> sessionmaker[Session]:
             expire_on_commit=False,
         )
     return _sync_session_factory
+
+
+async def set_current_org_id(session: AsyncSession, org_id: uuid.UUID | str) -> None:
+    """Sets PostgreSQL session variable for Row-Level Security isolation."""
+    await session.execute(
+        text("SELECT set_config('app.current_org_id', :org_id, false)"),
+        {"org_id": str(org_id)},
+    )
+
+
+@asynccontextmanager
+async def tenant_session(org_id: uuid.UUID | str) -> AsyncGenerator[AsyncSession, None]:
+    """Provides an async session with RLS org_id pre-configured."""
+    factory = get_async_session_factory()
+    async with factory() as session:
+        await set_current_org_id(session, org_id)
+        try:
+            yield session
+        finally:
+            await session.close()
 
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
