@@ -1,6 +1,9 @@
 # Project Implementation Progress
 
 ## Current Status: Phase 2 In Progress (Phase 2A Complete, Phase 2B Verification Underway)
+- **Current step**: Phase 2B live inbound call debugging (investigating media stream disconnect and TwiML/WebSocket config).
+- **Next action**: Identify root cause of inbound media stream disconnect, get approval for minimal fix, and test inbound flow. Live outbound to Indian numbers marked BLOCKED until an Indian telephony provider (Exotel/Plivo) is available.
+
 
 ---
 
@@ -205,8 +208,9 @@ python apps/gateway/scripts/test_twilio_client.py --live
    - Mypy type-checking: 0 errors across 25 source files (`python -m mypy apps/api/src packages/shared apps/gateway/providers`).
 
 #### Diagnostics & Key Findings (Phase 2B):
+- **Live Outbound Blocked**: Live outbound to Indian numbers from the US trial number is blocked by carrier filtering (robocall/spam screening auto-forwards or drops calls within seconds). Marked **BLOCKED** until an Indian provider (Exotel/Plivo with KYC) is integrated. Focus is solely on inbound calls.
 - **Twilio Trial Account Constraints**: Twilio trial accounts reject REST API parameters like `TimeLimit`, `StatusCallback`, and inline `Twiml`, returning HTTP 400. Solution: Outbound calls pass `Url` pointing to `/api/v1/telephony/twilio/incoming`, where the 180s duration cap is enforced by the pipeline watchdog (`_run_watchdog`), and `<Connect action="/api/v1/telephony/twilio/status" method="POST">` in TwiML captures call completion callbacks.
-- **Indian Carrier Spam Protection on Outbound Calls**: Outbound calls dispatched from US Twilio numbers (`+1 737...`) to Indian mobile numbers (`+91 707...`) are screened and auto-forwarded by carrier spam/DND filters within 4 seconds (`forwarded_from: +917075765097, answered_by: null`). Inbound calls (user calling Twilio from their mobile phone) bypass carrier robocall spam filters completely.
+- **Phase 2B Live Inbound Status**: Not yet verified. Webhook receives inbound calls, but media stream disconnects immediately after trial greeting. Debugging in progress.
 - **Windows Socket Isolation & Asyncio**: On Windows, Standard Sandbox Mode blocks loopback socket connections (`[WinError 10013]`). Because Python's `asyncio` on Windows creates a loopback socket pair for its internal self-pipe, commands running `asyncio` event loops or test suites run with `BypassSandbox: true`.
 
 #### How to Run / Verify Phase 2B:

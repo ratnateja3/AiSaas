@@ -90,3 +90,11 @@
 6. **Execution & Windows Network Isolation**:
    - CLI tools run via `python -m` (e.g. `python -m pytest`, `python -m ruff`, `python -m mypy`).
    - On Windows, Standard Sandbox Mode blocks loopback socket connections (`[WinError 10013]`). Because Python's `asyncio` on Windows creates a loopback socket pair for its internal self-pipe, commands running `asyncio` event loops or test suites must run with `BypassSandbox: true`.
+
+---
+
+## 7. Session Protocol
+- **Cadence**: After each completed step, update the "Current step / Next action" lines in `PROGRESS.md` and make a git commit (`wip:` prefix is fine if tests are not green yet). Never wait until the end of a phase.
+- **Pre-commit safety**: Before every commit run `git status`; never commit `.env`, `sessions/`, `*.wav`, tokens or any credential. Commit locally only; never push unless explicitly asked.
+- **Session start**: At the start of every session, read `CONTEXT.md` and `PROGRESS.md`, run `git status` and `git diff --stat`, and state what looks unfinished before changing anything.
+
