@@ -15,6 +15,7 @@ from api.routes.telephony import (
     twilio_media_stream_websocket,
     twilio_provider,
     twilio_status_callback,
+    twilio_stream_status_callback,
 )
 from shared.audio_codecs import mulaw_encode
 from shared.models.agents import Agent, AgentVersion
@@ -30,9 +31,12 @@ def _make_mock_request(data: dict[str, str], path: str = "/") -> Request:
     return req
 
 
-def test_twilio_incoming_webhook():
+def test_twilio_incoming_webhook(monkeypatch):
     """Verify that inbound webhook returns valid TwiML directing caller to stream."""
     async def _run():
+        monkeypatch.setenv("TWILIO_SAY_TEST", "false")
+        monkeypatch.setenv("TWILIO_STREAM_TEST", "false")
+        monkeypatch.setenv("TWILIO_STREAM_TEST_URL", "")
         org_id = uuid.uuid4()
         agent_id = uuid.uuid4()
         version_id = uuid.uuid4()
@@ -80,9 +84,189 @@ def test_twilio_incoming_webhook():
                 assert "<Response>" in body
                 assert "<Connect" in body
                 assert "<Stream" in body
+                assert "statusCallback=" in body
+                assert 'statusCallbackMethod="POST"' in body
                 assert 'name="token"' in body
                 assert 'name="call_id"' in body
                 assert 'name="agent_id"' in body
+
+    asyncio.run(_run())
+
+
+def test_twilio_incoming_say_test(monkeypatch, caplog):
+    """Verify that TWILIO_SAY_TEST returns say-only TwiML, verifies signature, and skips Call row creation."""
+    import logging
+
+    async def _run():
+        monkeypatch.setenv("TWILIO_SAY_TEST", "true")
+        monkeypatch.setenv("TWILIO_STREAM_TEST", "false")
+        monkeypatch.setenv("TWILIO_STREAM_TEST_URL", "")
+
+        data = {
+            "CallSid": "CA98765432",
+            "From": "+919876543210",
+            "To": "+918001234567",
+            "CallStatus": "ringing",
+        }
+        req = _make_mock_request(data, path="/api/v1/telephony/twilio/incoming")
+        public_url = settings.PUBLIC_BASE_URL.rstrip("/") + "/api/v1/telephony/twilio/incoming"
+        sig = twilio_provider.compute_signature(public_url, data, settings.TWILIO_AUTH_TOKEN)
+
+        mock_session_factory = MagicMock()
+
+        with caplog.at_level(logging.INFO):
+            with patch("api.routes.telephony.get_async_session_factory", mock_session_factory):
+                response = await twilio_incoming_call(request=req, x_twilio_signature=sig)
+
+        assert response.status_code == 200
+        assert response.media_type == "application/xml"
+        body = response.body.decode("utf-8")
+        expected_twiml = (
+            "<Response>"
+            "<Say>Hello, this is a test from the server.</Say>"
+            '<Pause length="2"/>'
+            "<Say>The test is working. Goodbye.</Say>"
+            "</Response>"
+        )
+        assert body == expected_twiml
+
+        # Verify no database session factory was touched (no Call row created)
+        mock_session_factory.assert_not_called()
+
+        # Verify log message
+        assert "[SAY TEST] returned say-only TwiML" in caplog.text
+
+    asyncio.run(_run())
+
+
+def test_twilio_incoming_stream_test(monkeypatch, caplog):
+    """Verify that TWILIO_STREAM_TEST returns minimal TwiML with no action and no Parameter elements."""
+    import logging
+    from urllib.parse import urlparse
+
+    async def _run():
+        monkeypatch.setenv("TWILIO_STREAM_TEST", "true")
+        monkeypatch.setenv("TWILIO_SAY_TEST", "false")
+        monkeypatch.setenv("TWILIO_STREAM_TEST_URL", "")
+
+        data = {
+            "CallSid": "CA11223344",
+            "From": "+919876543210",
+            "To": "+918001234567",
+            "CallStatus": "ringing",
+        }
+        req = _make_mock_request(data, path="/api/v1/telephony/twilio/incoming")
+        public_url = settings.PUBLIC_BASE_URL.rstrip("/") + "/api/v1/telephony/twilio/incoming"
+        sig = twilio_provider.compute_signature(public_url, data, settings.TWILIO_AUTH_TOKEN)
+
+        public_host = (
+            urlparse(settings.PUBLIC_BASE_URL).netloc
+            or settings.PUBLIC_BASE_URL.replace("https://", "").replace("http://", "").rstrip("/")
+        )
+        stream_status_callback_url = f"{settings.PUBLIC_BASE_URL.rstrip('/')}/api/v1/telephony/twilio/stream-status"
+        expected_twiml = (
+            f'<Response><Connect><Stream url="wss://{public_host}/ws/telephony/twilio" '
+            f'statusCallback="{stream_status_callback_url}" statusCallbackMethod="POST"/></Connect></Response>'
+        )
+
+        mock_session_factory = MagicMock()
+
+        with caplog.at_level(logging.INFO):
+            with patch("api.routes.telephony.get_async_session_factory", mock_session_factory):
+                response = await twilio_incoming_call(request=req, x_twilio_signature=sig)
+
+        assert response.status_code == 200
+        assert response.media_type == "application/xml"
+        body = response.body.decode("utf-8")
+        assert body == expected_twiml
+        assert "action=" not in body
+        assert "<Parameter" not in body
+
+        # Verify no database session factory was touched
+        mock_session_factory.assert_not_called()
+
+        # Verify stream test log
+        assert f"[STREAM TEST] stream url host={public_host}" in caplog.text
+
+    asyncio.run(_run())
+
+
+def test_twilio_incoming_stream_test_custom_url(monkeypatch, caplog):
+    """Verify that TWILIO_STREAM_TEST_URL returns TwiML with the custom URL and no statusCallback."""
+    import logging
+
+    async def _run():
+        custom_url = "wss://echo.websocket.org"
+        monkeypatch.setenv("TWILIO_STREAM_TEST_URL", custom_url)
+        monkeypatch.setenv("TWILIO_STREAM_TEST", "false")
+        monkeypatch.setenv("TWILIO_SAY_TEST", "false")
+
+        data = {
+            "CallSid": "CA99887766",
+            "From": "+919876543210",
+            "To": "+918001234567",
+            "CallStatus": "ringing",
+        }
+        req = _make_mock_request(data, path="/api/v1/telephony/twilio/incoming")
+        public_url = settings.PUBLIC_BASE_URL.rstrip("/") + "/api/v1/telephony/twilio/incoming"
+        sig = twilio_provider.compute_signature(public_url, data, settings.TWILIO_AUTH_TOKEN)
+
+        expected_twiml = f'<Response><Connect><Stream url="{custom_url}"/></Connect></Response>'
+        mock_session_factory = MagicMock()
+
+        with caplog.at_level(logging.INFO):
+            with patch("api.routes.telephony.get_async_session_factory", mock_session_factory):
+                response = await twilio_incoming_call(request=req, x_twilio_signature=sig)
+
+        assert response.status_code == 200
+        assert response.media_type == "application/xml"
+        body = response.body.decode("utf-8")
+        assert body == expected_twiml
+        assert "action=" not in body
+        assert "statusCallback=" not in body
+        assert "<Parameter" not in body
+
+        # Verify no database session factory was touched
+        mock_session_factory.assert_not_called()
+
+        # Verify stream test log
+        assert f"[STREAM TEST] stream url host={custom_url}" in caplog.text
+
+    asyncio.run(_run())
+
+
+def test_twilio_stream_test_url_disabled_in_production(monkeypatch):
+    """Verify that TWILIO_STREAM_TEST_URL is ignored when ENVIRONMENT != 'development'."""
+    from api.routes.telephony import get_twilio_stream_test_url
+
+    monkeypatch.setenv("TWILIO_STREAM_TEST_URL", "wss://echo.websocket.org")
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    url = get_twilio_stream_test_url()
+    assert url == ""
+
+
+def test_twilio_stream_status_callback(caplog):
+    """Verify Twilio stream-status callback verifies signature, logs fields, and returns 204."""
+    import logging
+
+    async def _run():
+        data = {
+            "CallSid": "CA12345678",
+            "StreamSid": "MZ87654321",
+            "StreamEvent": "stream-error",
+            "StreamError": "31920",
+        }
+        req = _make_mock_request(data, path="/api/v1/telephony/twilio/stream-status")
+        public_url = settings.PUBLIC_BASE_URL.rstrip("/") + "/api/v1/telephony/twilio/stream-status"
+        sig = twilio_provider.compute_signature(public_url, data, settings.TWILIO_AUTH_TOKEN)
+
+        with caplog.at_level(logging.INFO):
+            response = await twilio_stream_status_callback(request=req, x_twilio_signature=sig)
+
+        assert response.status_code == 204
+        assert "[STREAM STATUS]" in caplog.text
+        assert "'StreamError': '31920'" in caplog.text
+        assert "'StreamSid': 'MZ87654321'" in caplog.text
 
     asyncio.run(_run())
 

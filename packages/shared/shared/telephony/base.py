@@ -70,6 +70,7 @@ class TelephonyProvider(Protocol):
         agent_id: uuid.UUID | str,
         token: str,
         status_callback_url: str | None = None,
+        stream_status_callback_url: str | None = None,
     ) -> str: ...
 
     def verify_webhook_signature(

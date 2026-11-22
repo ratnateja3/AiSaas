@@ -182,3 +182,15 @@ python apps/gateway/scripts/outbound_call.py --to +91XXXXXXXXXX
 | **Error 21608: Unverified Number (Trial)** | Twilio Trial accounts can only place calls/SMS to verified numbers. | Go to [Twilio Console > Verified Caller IDs](https://console.twilio.com/us1/develop/phone-numbers/manage/verified) and add your mobile phone number. |
 | **Call Terminates at Exactly 180s** | Max duration cap reached. | Expected behavior during testing. Prevents runaway carrier charges. Configurable per agent version via `max_call_seconds`. |
 
+---
+
+### Dev-Only Diagnostic Flags
+
+The following settings are strictly for local debugging and diagnostics. They must remain disabled (`false` or empty) in production.
+
+| Environment Variable | Default | Purpose & Behavior |
+| :--- | :--- | :--- |
+| `TWILIO_SAY_TEST` | `false` | When `true`, `/api/v1/telephony/twilio/incoming` skips database session creation and returns static say-only TwiML (`<Say>Hello, this is a test from the server...</Say>`). Used to verify HTTP tunnel connectivity and signature checks without opening WebSockets. |
+| `TWILIO_STREAM_TEST` | `false` | When `true`, returns minimal `<Response><Connect><Stream url="wss://..."/></Connect></Response>` TwiML without `action` or `<Parameter>` tags to test raw carrier WebSocket connections. |
+| `TWILIO_STREAM_TEST_URL` | `""` | **Development-only**. When populated (and `ENVIRONMENT=development`), points Twilio's `<Stream>` to an external WebSocket echo URL (e.g. `wss://ws.postman-echo.com/raw`) to isolate carrier-side stream dispatch from local tunnel/server issues. Ignored outside development. |
+

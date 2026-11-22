@@ -1,8 +1,9 @@
 import logging
+import os
 import uuid
 from datetime import UTC, datetime
 from typing import Optional
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlparse
 
 from fastapi import (
     APIRouter,
@@ -41,6 +42,65 @@ settings = get_settings()
 twilio_provider = TwilioTelephonyProvider()
 
 
+def is_twilio_say_test_enabled() -> bool:
+    """Reads TWILIO_SAY_TEST dynamically at request time (from environment, .env file, or settings)."""
+    env_val = os.getenv("TWILIO_SAY_TEST")
+    if env_val is not None:
+        return env_val.strip().lower() in ("true", "1", "yes", "on")
+    try:
+        from dotenv import dotenv_values
+
+        from api.config import _local_env, _root_env
+
+        dot = dotenv_values(_root_env) or dotenv_values(_local_env)
+        val = dot.get("TWILIO_SAY_TEST")
+        if val is not None:
+            return val.strip().lower() in ("true", "1", "yes", "on")
+    except Exception:
+        pass
+    return bool(get_settings().TWILIO_SAY_TEST)
+
+
+def is_twilio_stream_test_enabled() -> bool:
+    """Reads TWILIO_STREAM_TEST dynamically at request time (from environment, .env file, or settings)."""
+    env_val = os.getenv("TWILIO_STREAM_TEST")
+    if env_val is not None:
+        return env_val.strip().lower() in ("true", "1", "yes", "on")
+    try:
+        from dotenv import dotenv_values
+
+        from api.config import _local_env, _root_env
+
+        dot = dotenv_values(_root_env) or dotenv_values(_local_env)
+        val = dot.get("TWILIO_STREAM_TEST")
+        if val is not None:
+            return val.strip().lower() in ("true", "1", "yes", "on")
+    except Exception:
+        pass
+    return bool(get_settings().TWILIO_STREAM_TEST)
+
+
+def get_twilio_stream_test_url() -> str:
+    """Reads TWILIO_STREAM_TEST_URL dynamically at request time (dev-only; disabled outside development)."""
+    if get_settings().ENVIRONMENT != "development":
+        return ""
+    env_val = os.getenv("TWILIO_STREAM_TEST_URL")
+    if env_val is not None:
+        return env_val.strip()
+    try:
+        from dotenv import dotenv_values
+
+        from api.config import _local_env, _root_env
+
+        dot = dotenv_values(_root_env) or dotenv_values(_local_env)
+        val = dot.get("TWILIO_STREAM_TEST_URL")
+        if val is not None:
+            return str(val).strip()
+    except Exception:
+        pass
+    return str(get_settings().TWILIO_STREAM_TEST_URL or "").strip()
+
+
 @router.post("/api/v1/telephony/twilio/incoming")
 async def twilio_incoming_call(
     request: Request,
@@ -73,6 +133,35 @@ async def twilio_incoming_call(
             logger.warning(f"❌ [SIGNATURE FAILED] Invalid Twilio webhook signature for incoming call {call_sid}")
             raise HTTPException(status_code=403, detail="Invalid request signature")
         logger.info(f"✅ [SIGNATURE OK] Twilio webhook signature verified for CallSid={call_sid}")
+
+    public_host = urlparse(settings.PUBLIC_BASE_URL).netloc or settings.PUBLIC_BASE_URL.replace("https://", "").replace("http://", "").rstrip("/")
+    stream_status_callback_url = f"{settings.PUBLIC_BASE_URL.rstrip('/')}/api/v1/telephony/twilio/stream-status"
+    custom_stream_url = get_twilio_stream_test_url()
+
+    # 2. Check for temporary STREAM TEST mode (read at request time, not import)
+    if is_twilio_stream_test_enabled() or custom_stream_url:
+        if custom_stream_url:
+            logger.info(f"[STREAM TEST] stream url host={custom_stream_url}")
+            stream_test_twiml = f'<Response><Connect><Stream url="{custom_stream_url}"/></Connect></Response>'
+        else:
+            logger.info(f"[STREAM TEST] stream url host={public_host}")
+            stream_test_twiml = (
+                f'<Response><Connect><Stream url="wss://{public_host}/ws/telephony/twilio" '
+                f'statusCallback="{stream_status_callback_url}" statusCallbackMethod="POST"/></Connect></Response>'
+            )
+        return Response(content=stream_test_twiml, media_type="application/xml")
+
+    # 3. Check for temporary SAY TEST mode (read at request time, not import)
+    if is_twilio_say_test_enabled():
+        logger.info("[SAY TEST] returned say-only TwiML")
+        say_twiml = (
+            "<Response>"
+            "<Say>Hello, this is a test from the server.</Say>"
+            '<Pause length="2"/>'
+            "<Say>The test is working. Goodbye.</Say>"
+            "</Response>"
+        )
+        return Response(content=say_twiml, media_type="application/xml")
 
     session_factory = get_async_session_factory()
     async with session_factory() as session:
@@ -134,8 +223,10 @@ async def twilio_incoming_call(
         agent_id=agent.id,
         token=token,
         status_callback_url=status_callback_url,
+        stream_status_callback_url=stream_status_callback_url,
     )
 
+    logger.info(f"Stream URL host={public_host}")
     logger.info(f"Accepted inbound call {call_sid} -> call_id={call.id}, agent='{agent.name}'")
     return Response(content=twiml, media_type="application/xml")
 
@@ -170,14 +261,53 @@ async def twilio_status_callback(
     return {"status": "ok"}
 
 
+@router.post("/api/v1/telephony/twilio/stream-status", status_code=204)
+async def twilio_stream_status_callback(
+    request: Request,
+    x_twilio_signature: Optional[str] = Header(None, alias="X-Twilio-Signature"),
+) -> Response:
+    """
+    Twilio Media Stream status callback webhook tracking stream lifecycle & errors.
+    Expects fields like StreamEvent, StreamError, StreamSid, CallSid.
+    """
+    body_bytes = await request.body()
+    form_dict = dict(parse_qsl(body_bytes.decode("utf-8")))
+
+    # Verify Twilio Signature against the exact requested URL
+    sig_str = x_twilio_signature if isinstance(x_twilio_signature, str) else ""
+    if settings.TWILIO_AUTH_TOKEN:
+        public_url = settings.PUBLIC_BASE_URL.rstrip("/") + request.url.path
+        is_valid = twilio_provider.verify_webhook_signature(
+            url=public_url,
+            post_params=form_dict,
+            signature=sig_str,
+            auth_token=settings.TWILIO_AUTH_TOKEN,
+        )
+        if not is_valid and settings.ENVIRONMENT != "development":
+            logger.warning("❌ [SIGNATURE FAILED] Invalid Twilio webhook signature on stream-status")
+            raise HTTPException(status_code=403, detail="Invalid request signature")
+
+    # Safe log of form fields without any credentials
+    safe_fields = {
+        k: v
+        for k, v in form_dict.items()
+        if "token" not in k.lower() and "secret" not in k.lower() and "auth" not in k.lower()
+    }
+    logger.info(f"📊 [STREAM STATUS] {safe_fields}")
+
+    return Response(status_code=204)
+
+
 @router.websocket("/ws/telephony/twilio")
 async def twilio_media_stream_websocket(websocket: WebSocket) -> None:
     """
     Twilio Media Streams bidirectional audio WebSocket endpoint.
     Streams 8 kHz mu-law audio frames and handles barge-in interruption.
     """
+    client_info = f"{websocket.client.host}:{websocket.client.port}" if websocket.client else "unknown"
+    logger.info(f"🌐 [WS HANDSHAKE] Incoming WebSocket connection attempt from {client_info}")
     await websocket.accept()
-    logger.info("Twilio Media Streams WebSocket connected.")
+    logger.info(f"✅ [WS CONNECTED] WebSocket connection accepted from {client_info}")
 
     pipeline: Optional[TelephonyVoicePipeline] = None
     session_factory = get_async_session_factory()
@@ -200,15 +330,22 @@ async def twilio_media_stream_websocket(websocket: WebSocket) -> None:
                 call_id_param = custom_params.get("call_id", "")
                 agent_id_param = custom_params.get("agent_id", "")
 
+                logger.info(
+                    f"📥 [WS START RECEIVED] Twilio 'start' event: "
+                    f"streamSid={stream_sid}, call_id={call_id_param}, agent_id={agent_id_param}"
+                )
+
                 # 1. Validate Signed Short-Lived Token
                 is_valid, token_call_id, token_agent_id, err_reason = verify_stream_token(
                     token=token,
                     secret_key=settings.SECRET_KEY,
                 )
                 if not is_valid:
-                    logger.warning(f"Unauthorized stream handshake: {err_reason} (token: {token[:10]}...)")
+                    logger.warning(f"❌ [WS TOKEN REJECTED] Unauthorized stream handshake: reason={err_reason}")
                     await websocket.close(code=1008)
                     return
+
+                logger.info(f"🔑 [WS TOKEN VALID] Stream token verified for call_id={token_call_id}")
 
                 call_id = uuid.UUID(token_call_id or call_id_param)
                 agent_id = uuid.UUID(token_agent_id or agent_id_param)
@@ -219,7 +356,7 @@ async def twilio_media_stream_websocket(websocket: WebSocket) -> None:
                     res = await session.execute(stmt)
                     call = res.scalar_one_or_none()
                     if not call:
-                        logger.error(f"Call record {call_id} not found in DB")
+                        logger.error(f"❌ [WS START FAILED] Call record {call_id} not found in DB")
                         await websocket.close(code=1008)
                         return
 
@@ -233,7 +370,7 @@ async def twilio_media_stream_websocket(websocket: WebSocket) -> None:
                     res_agent = await session.execute(stmt_agent)
                     agent_row = res_agent.first()
                     if not agent_row:
-                        logger.error(f"Agent {agent_id} not found in DB")
+                        logger.error(f"❌ [WS START FAILED] Agent {agent_id} not found in DB")
                         await websocket.close(code=1008)
                         return
 

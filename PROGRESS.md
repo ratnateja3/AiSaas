@@ -1,8 +1,8 @@
 # Project Implementation Progress
 
-## Current Status: Phase 2 In Progress (Phase 2A Complete, Phase 2B Verification Underway)
-- **Current step**: Phase 2B live inbound call debugging (investigating media stream disconnect and TwiML/WebSocket config).
-- **Next action**: Identify root cause of inbound media stream disconnect, get approval for minimal fix, and test inbound flow. Live outbound to Indian numbers marked BLOCKED until an Indian telephony provider (Exotel/Plivo) is available.
+## Current Status: Phase 2 Telephony Pipeline Built & Mock-Tested (Live Carrier Verification Deferred)
+- **Current step**: Phase 2 wrapped up (mock pipeline verified, live carrier verification deferred).
+- **Next action**: Phase 3 (Real-Time Voice Streaming Gateway / WebSockets & barge-in) or resume live telephony verification on a stable cloud VM / Indian provider.
 
 
 ---
@@ -175,7 +175,35 @@ python apps/gateway/scripts/test_twilio_client.py --live
 
 ---
 
-### Phase 2B: Live Telephony Streaming & Twilio Verification (In Progress - ~85% Complete)
+### Phase 2B: Live Telephony Streaming & Twilio Verification (Wrap-Up / Carrier Verification Deferred)
+
+#### Status Breakdown:
+- **VERIFIED**:
+  - Live Twilio -> tunnel -> API webhook with signature check (`POST /api/v1/telephony/twilio/incoming`).
+  - Say-only TwiML (`TWILIO_SAY_TEST=true`) works end-to-end on a live phone call, confirming carrier call delivery, valid TwiML parse, and audio playback.
+  - Full phone pipeline over public `wss://` URL with the fake caller (`test_twilio_client.py`) using mock providers (zero-cost) and live Sarvam AI.
+  - 31 automated tests green across API, codecs, chunker, VAD, barge-in, and telephony routing.
+- **NOT VERIFIED**:
+  - Twilio opening the media stream to our WebSocket (no handshake ever reached the API; a test call with `TWILIO_STREAM_TEST_URL` pointing to an external echo server stayed open about 30s once, which suggests trial Media Streams work at the carrier level).
+  - Live Sarvam over phone audio.
+  - Live phone barge-in.
+- **BLOCKED**:
+  - Live outbound calls to Indian mobile numbers from a US trial number due to international telecom carrier filtering (calls dropped or auto-diverted before answering).
+- **FINDINGS**:
+  - The free Pinggy reverse tunnel (`a.pinggy.io`) is the main suspect for dropped or un-routed WebSocket upgrade requests.
+  - The Twilio `<Stream statusCallback="...">` endpoint never fired on disconnect.
+  - Twilio REST API showed zero error notifications for recent Call SIDs.
+  - Twilio Voice Insights Events API resource returned 404 (and HTTP 401 code 20003: feature unavailable on trial accounts).
+
+#### DEFERRED TASK: Live Telephony Verification
+Resume on a stable public host (e.g. small cloud VM with fixed public IPv4/DNS and Let's Encrypt TLS) or with an Indian provider (Exotel / Plivo):
+1. **Target Environment**: Deploy `apps/api` to a cloud VM or provision an Exotel/Plivo Indian virtual number with KYC.
+2. **Diagnostic Flags to Use**:
+   - `TWILIO_SAY_TEST=true`: Validate incoming webhook, signature verification, and basic audio playback without WebSocket dependencies.
+   - `TWILIO_STREAM_TEST=true`: Return minimal `<Connect><Stream>` TwiML without extra parameters to isolate basic WebSocket connectivity.
+   - `TWILIO_STREAM_TEST_URL=<echo-wss-url>`: (Dev-only) Route media stream to external WebSocket echo service to verify carrier stream behavior.
+   - `USE_MOCK_PROVIDERS=true`: Run end-to-end mock conversation turns on the phone without incurring Sarvam API costs.
+   - `USE_MOCK_PROVIDERS=false`: Switch to live Sarvam AI Telugu voice agent once mock streaming is verified.
 
 #### What Exists & Has Been Built:
 1. **Zero-Cost Mock / Live Provider Switch**:
@@ -241,7 +269,7 @@ python apps/gateway/scripts/outbound_call.py
 - [x] **Phase 0**: Monorepo Foundation, Docker Compose, Initial Identity Schema & Migrations, CI
 - [x] **Phase 1**: Provider Abstraction Layer & Sarvam Voice Adapters (STT, LLM, TTS)
 - [x] **Phase 2A**: Telephony Abstraction, Twilio Adapter, Database Schema & Fake-Caller Testing
-- [ ] **Phase 2B**: Live Telephony Calls (Tunnel, Inbound/Outbound Phone Verification - ~85% complete)
+- [ ] **Phase 2B**: Live Telephony Streaming & Twilio Carrier Verification (Deferred: pipeline built & mock-tested; live verification pending stable host / Indian provider)
 - [ ] **Phase 3**: Real-Time Voice Streaming Gateway (`apps/gateway` WebSockets & Barge-In)
 - [ ] **Phase 4**: Database Schema Expansion (Agents, Knowledge Base, Telephony, Campaigns, Calls, Billing from `docs/schema/`)
 - [ ] **Phase 5**: Management REST API (`apps/api` - Auth, Org Multi-Tenancy, Agent Management, Telephony Routing)

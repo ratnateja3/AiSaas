@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     PUBLIC_BASE_URL: str = "http://localhost:8000"
     SECRET_KEY: str = "dev-sarvam-secret-key-32-chars-minimum"
     USE_MOCK_PROVIDERS: bool = False
+    TWILIO_SAY_TEST: bool = False
+    TWILIO_STREAM_TEST: bool = False
+    TWILIO_STREAM_TEST_URL: str = ""
 
     model_config = SettingsConfigDict(
         env_file=(_root_env, _local_env),
